@@ -1,0 +1,450 @@
+import 'dart:async';
+import 'dart:io';
+
+import 'package:flutter/material.dart';
+import 'package:libserialport/libserialport.dart';
+
+import 'core/scale/scale_service.dart';
+import 'core/widgets/modrix_brand_mark.dart';
+
+void main() {
+  runApp(const ScaleTesterApp());
+}
+
+class ScaleTesterApp extends StatelessWidget {
+  const ScaleTesterApp({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return MaterialApp(
+      debugShowCheckedModeBanner: false,
+      title: 'MODRIX Test vahy',
+      theme: ThemeData(
+        colorScheme: ColorScheme.fromSeed(seedColor: const Color(0xFF1976D2)),
+        useMaterial3: true,
+      ),
+      home: const ScaleTesterScreen(),
+    );
+  }
+}
+
+class ScaleTesterScreen extends StatefulWidget {
+  const ScaleTesterScreen({super.key});
+
+  @override
+  State<ScaleTesterScreen> createState() => _ScaleTesterScreenState();
+}
+
+class _ScaleTesterScreenState extends State<ScaleTesterScreen> {
+  final _scaleService = ScaleService();
+  final _portController = TextEditingController();
+  final _timeoutController = TextEditingController(text: '1500');
+  final _intervalController = TextEditingController(text: '1000');
+  final _logs = <String>[];
+
+  List<String> _ports = const <String>[];
+  String _protocol = ScaleService.casErEcr10Protocol;
+  ScaleReading? _lastReading;
+  String? _lastError;
+  bool _busy = false;
+  bool _continuous = false;
+  Timer? _timer;
+
+  @override
+  void initState() {
+    super.initState();
+    _refreshPorts();
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    _portController.dispose();
+    _timeoutController.dispose();
+    _intervalController.dispose();
+    super.dispose();
+  }
+
+  void _refreshPorts() {
+    final ports = SerialPort.availablePorts;
+    setState(() {
+      _ports = ports;
+      if (_portController.text.trim().isEmpty && ports.isNotEmpty) {
+        _portController.text = ports.first;
+      }
+    });
+    _log('Nalezené porty: ${ports.isEmpty ? 'žádné' : ports.join(', ')}');
+  }
+
+  Future<void> _readOnce() async {
+    if (_busy) return;
+    final portName = _portController.text.trim();
+    final timeoutMs = int.tryParse(_timeoutController.text.trim()) ?? 1500;
+    final definition = ScaleService.protocolDefinition(_protocol);
+
+    setState(() {
+      _busy = true;
+      _lastError = null;
+    });
+
+    final startedAt = DateTime.now();
+    try {
+      final reading = await _scaleService.readFromConfig({
+        'type': 'serial',
+        'address': portName,
+        'protocol': definition.protocol,
+        'baud_rate': definition.baudRate,
+        'data_bits': definition.dataBits,
+        'parity': definition.parity,
+        'stop_bits': definition.stopBits,
+      }, timeout: Duration(milliseconds: timeoutMs));
+
+      setState(() {
+        _lastReading = reading;
+        _lastError = null;
+      });
+      _log(
+        'OK ${reading.weightKg.toStringAsFixed(3)} kg, '
+        '${reading.responseTimeMs ?? DateTime.now().difference(startedAt).inMilliseconds} ms, '
+        'raw ${ScaleService.bytesToHex(reading.rawBytes)}',
+      );
+    } on ScaleProtocolException catch (error) {
+      setState(() => _lastError = error.message);
+      _log('CHYBA ${error.message}');
+    } catch (error) {
+      setState(() => _lastError = error.toString());
+      _log('CHYBA $error');
+    } finally {
+      if (mounted) {
+        setState(() => _busy = false);
+      }
+    }
+  }
+
+  void _toggleContinuous() {
+    if (_continuous) {
+      _timer?.cancel();
+      setState(() => _continuous = false);
+      _log('Průběžné čtení zastaveno');
+      return;
+    }
+
+    final intervalMs = int.tryParse(_intervalController.text.trim()) ?? 1000;
+    setState(() => _continuous = true);
+    _log('Průběžné čtení spuštěno, interval $intervalMs ms');
+    unawaited(_readOnce());
+    _timer = Timer.periodic(
+      Duration(milliseconds: intervalMs.clamp(250, 10000)),
+      (_) => _readOnce(),
+    );
+  }
+
+  void _log(String message) {
+    final stamp = DateTime.now().toIso8601String().substring(11, 19);
+    setState(() {
+      _logs.insert(0, '$stamp  $message');
+      if (_logs.length > 200) {
+        _logs.removeRange(200, _logs.length);
+      }
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final definition = ScaleService.protocolDefinition(_protocol);
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('MODRIX Test vahy'),
+        actions: [
+          IconButton(
+            tooltip: 'Obnovit COM porty',
+            onPressed: _refreshPorts,
+            icon: const Icon(Icons.refresh),
+          ),
+        ],
+      ),
+      body: SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.all(20),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              SizedBox(
+                width: 420,
+                child: ListView(
+                  children: [
+                    const Center(child: ModrixBrandMark(size: 64)),
+                    const SizedBox(height: 16),
+                    Text(
+                      'Samostatný test sériové váhy',
+                      style: Theme.of(context).textTheme.headlineSmall,
+                      textAlign: TextAlign.center,
+                    ),
+                    const SizedBox(height: 24),
+                    _buildPortField(),
+                    const SizedBox(height: 12),
+                    DropdownButtonFormField<String>(
+                      initialValue: _protocol,
+                      decoration: const InputDecoration(
+                        labelText: 'Protokol',
+                        border: OutlineInputBorder(),
+                      ),
+                      items: ScaleService.supportedProtocols
+                          .map(
+                            (protocol) => DropdownMenuItem(
+                              value: protocol.protocol,
+                              child: Text(
+                                '${protocol.label} (${protocol.serialLabel})',
+                              ),
+                            ),
+                          )
+                          .toList(),
+                      onChanged: _busy || _continuous
+                          ? null
+                          : (value) => setState(
+                              () => _protocol =
+                                  value ?? ScaleService.casErEcr10Protocol,
+                            ),
+                    ),
+                    const SizedBox(height: 12),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: TextField(
+                            controller: _timeoutController,
+                            keyboardType: TextInputType.number,
+                            decoration: const InputDecoration(
+                              labelText: 'Timeout čtení ms',
+                              border: OutlineInputBorder(),
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: TextField(
+                            controller: _intervalController,
+                            keyboardType: TextInputType.number,
+                            decoration: const InputDecoration(
+                              labelText: 'Interval ms',
+                              border: OutlineInputBorder(),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 16),
+                    Wrap(
+                      spacing: 12,
+                      runSpacing: 12,
+                      children: [
+                        FilledButton.icon(
+                          onPressed: _busy ? null : _readOnce,
+                          icon: _busy
+                              ? const SizedBox(
+                                  width: 18,
+                                  height: 18,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                  ),
+                                )
+                              : const Icon(Icons.scale),
+                          label: const Text('Otestovat jednou'),
+                        ),
+                        OutlinedButton.icon(
+                          onPressed: _toggleContinuous,
+                          icon: Icon(
+                            _continuous ? Icons.stop : Icons.play_arrow,
+                          ),
+                          label: Text(_continuous ? 'Zastavit' : 'Měřit stále'),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 18),
+                    _InfoCard(
+                      title: 'Nastavení',
+                      children: [
+                        _InfoLine('Port', _portController.text.trim()),
+                        _InfoLine('Protokol', definition.label),
+                        _InfoLine('Sériově', definition.serialLabel),
+                        _InfoLine('Platforma', Platform.operatingSystemVersion),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 20),
+              Expanded(
+                child: Column(
+                  children: [
+                    _buildResultPanel(),
+                    const SizedBox(height: 16),
+                    Expanded(child: _buildLogPanel()),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildPortField() {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        TextField(
+          controller: _portController,
+          decoration: const InputDecoration(
+            labelText: 'COM port',
+            hintText: 'např. COM3',
+            border: OutlineInputBorder(),
+          ),
+          textCapitalization: TextCapitalization.characters,
+        ),
+        if (_ports.isNotEmpty) ...[
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              for (final port in _ports)
+                ChoiceChip(
+                  label: Text(port),
+                  selected: _portController.text.trim() == port,
+                  onSelected: (_) => setState(() {
+                    _portController.text = port;
+                  }),
+                ),
+            ],
+          ),
+        ],
+      ],
+    );
+  }
+
+  Widget _buildResultPanel() {
+    final reading = _lastReading;
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(18),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text('Výsledek', style: Theme.of(context).textTheme.titleLarge),
+            const SizedBox(height: 12),
+            if (_lastError != null)
+              SelectableText(
+                _lastError!,
+                style: TextStyle(
+                  color: Theme.of(context).colorScheme.error,
+                  fontWeight: FontWeight.w600,
+                ),
+              )
+            else if (reading == null)
+              const Text('Zatím bez měření.')
+            else ...[
+              Text(
+                '${reading.weightKg.toStringAsFixed(3)} kg',
+                style: Theme.of(
+                  context,
+                ).textTheme.displaySmall?.copyWith(fontWeight: FontWeight.w700),
+              ),
+              const SizedBox(height: 8),
+              _InfoLine('Stabilní', reading.stable ? 'ano' : 'ne'),
+              _InfoLine('Protokol', reading.protocol),
+              _InfoLine(
+                'Odezva',
+                reading.responseTimeMs == null
+                    ? '-'
+                    : '${reading.responseTimeMs} ms',
+              ),
+              _InfoLine('Raw text', reading.rawPayload),
+              _InfoLine('Raw HEX', ScaleService.bytesToHex(reading.rawBytes)),
+              if (reading.diagnostics != null)
+                _InfoLine('Diagnostika', reading.diagnostics.toString()),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildLogPanel() {
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(18),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text('Log', style: Theme.of(context).textTheme.titleLarge),
+            const SizedBox(height: 12),
+            Expanded(
+              child: Scrollbar(
+                thumbVisibility: true,
+                child: ListView.builder(
+                  itemCount: _logs.length,
+                  itemBuilder: (context, index) => SelectableText(
+                    _logs[index],
+                    style: const TextStyle(fontFamily: 'monospace'),
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _InfoCard extends StatelessWidget {
+  const _InfoCard({required this.title, required this.children});
+
+  final String title;
+  final List<Widget> children;
+
+  @override
+  Widget build(BuildContext context) {
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(title, style: Theme.of(context).textTheme.titleMedium),
+            const SizedBox(height: 8),
+            ...children,
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _InfoLine extends StatelessWidget {
+  const _InfoLine(this.label, this.value);
+
+  final String label;
+  final String value;
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 3),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          SizedBox(
+            width: 110,
+            child: Text(
+              label,
+              style: const TextStyle(fontWeight: FontWeight.w600),
+            ),
+          ),
+          Expanded(child: SelectableText(value.isEmpty ? '-' : value)),
+        ],
+      ),
+    );
+  }
+}
