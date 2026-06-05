@@ -35,19 +35,15 @@ class ScaleProtocolDefinition {
   final String mode;
 
   String get serialLabel =>
-      '$baudRate $dataBits${parity == 'none'
-          ? 'N'
-          : parity == 'even'
-          ? 'E'
-          : 'O'}$stopBits';
+      '$baudRate $dataBits${parity == 'none' ? 'N' : parity == 'even' ? 'E' : 'O'}$stopBits';
 
   Map<String, dynamic> toConfig() => {
-    'protocol': protocol,
-    'baud_rate': baudRate,
-    'data_bits': dataBits,
-    'parity': parity,
-    'stop_bits': stopBits,
-  };
+        'protocol': protocol,
+        'baud_rate': baudRate,
+        'data_bits': dataBits,
+        'parity': parity,
+        'stop_bits': stopBits,
+      };
 }
 
 class ScaleReading {
@@ -442,21 +438,34 @@ class ScaleService {
     required int stopBits,
   }) async {
     final totalWatch = Stopwatch()..start();
-    final result = await _runWindowsScaleHelper(<String>[
-      '-NoProfile',
-      '-NonInteractive',
-      '-ExecutionPolicy',
-      'Bypass',
-      '-Command',
-      _windowsScaleReadScript,
-      portName,
-      baudRate.toString(),
-      dataBits.toString(),
-      _windowsParity(parity),
-      _windowsStopBits(stopBits),
-      definition.protocol,
-      timeout.inMilliseconds.toString(),
-    ], timeout + _windowsHelperStartupBudget);
+    Directory? helperDir;
+    _WindowsScaleHelperResult result;
+    try {
+      helperDir = await Directory.systemTemp.createTemp('modrix_scale_helper_');
+      final helperFile = File(
+        '${helperDir.path}${Platform.pathSeparator}read_scale.ps1',
+      );
+      await helperFile.writeAsString(_windowsScaleReadScript, encoding: utf8);
+      result = await _runWindowsScaleHelper(<String>[
+        '-NoProfile',
+        '-NonInteractive',
+        '-ExecutionPolicy',
+        'Bypass',
+        '-File',
+        helperFile.path,
+        portName,
+        baudRate.toString(),
+        dataBits.toString(),
+        _windowsParity(parity),
+        _windowsStopBits(stopBits),
+        definition.protocol,
+        timeout.inMilliseconds.toString(),
+      ], timeout + _windowsHelperStartupBudget);
+    } finally {
+      try {
+        await helperDir?.delete(recursive: true);
+      } catch (_) {}
+    }
     totalWatch.stop();
 
     final output = result.stdout.trim();
@@ -1075,7 +1084,6 @@ class ScaleService {
   }
 
   static const String _windowsScaleReadScript = r'''
-& {
 param(
     [string]$portName,
     [int]$baudRate,
@@ -1303,7 +1311,6 @@ try {
         if ($port.IsOpen) { $port.Close() }
         $port.Dispose()
     }
-}
 }
 ''';
 }
