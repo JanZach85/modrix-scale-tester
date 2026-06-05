@@ -1,8 +1,8 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
-import 'package:libserialport/libserialport.dart';
 
 import 'core/scale/scale_service.dart';
 import 'core/widgets/modrix_brand_mark.dart';
@@ -53,7 +53,7 @@ class _ScaleTesterScreenState extends State<ScaleTesterScreen> {
   @override
   void initState() {
     super.initState();
-    _refreshPorts();
+    unawaited(_refreshPorts());
   }
 
   @override
@@ -65,15 +65,71 @@ class _ScaleTesterScreenState extends State<ScaleTesterScreen> {
     super.dispose();
   }
 
-  void _refreshPorts() {
-    final ports = SerialPort.availablePorts;
-    setState(() {
-      _ports = ports;
-      if (_portController.text.trim().isEmpty && ports.isNotEmpty) {
-        _portController.text = ports.first;
-      }
-    });
-    _log('Nalezené porty: ${ports.isEmpty ? 'žádné' : ports.join(', ')}');
+  Future<void> _refreshPorts() async {
+    try {
+      final ports = await _discoverSerialPorts();
+      if (!mounted) return;
+      setState(() {
+        _ports = ports;
+        if (_portController.text.trim().isEmpty && ports.isNotEmpty) {
+          _portController.text = ports.first;
+        }
+      });
+      _log('Nalezené porty: ${ports.isEmpty ? 'žádné' : ports.join(', ')}');
+    } catch (error) {
+      if (!mounted) return;
+      setState(() => _ports = const <String>[]);
+      _log('CHYBA hledání COM portů: $error');
+    }
+  }
+
+  Future<List<String>> _discoverSerialPorts() async {
+    if (!Platform.isWindows) {
+      return const <String>[];
+    }
+
+    final result = await Process.run(
+      'powershell.exe',
+      const <String>[
+        '-NoProfile',
+        '-NonInteractive',
+        '-ExecutionPolicy',
+        'Bypass',
+        '-Command',
+        r'''
+try {
+  $ports = [System.IO.Ports.SerialPort]::GetPortNames() | Sort-Object
+  @{ ok = $true; ports = @($ports) } | ConvertTo-Json -Compress
+} catch {
+  @{ ok = $false; error = $_.Exception.Message } | ConvertTo-Json -Compress
+}
+''',
+      ],
+    ).timeout(const Duration(seconds: 10));
+
+    final output = result.stdout.toString().trim();
+    if (output.isEmpty) {
+      throw ScaleProtocolException(
+        'Windows serial port discovery returned no data: '
+        '${result.stderr.toString().trim()}',
+      );
+    }
+
+    final payload = jsonDecode(output) as Map<String, dynamic>;
+    if (payload['ok'] != true) {
+      throw ScaleProtocolException(
+        payload['error']?.toString() ?? 'Windows serial port discovery failed',
+      );
+    }
+
+    final rawPorts = payload['ports'];
+    if (rawPorts is List) {
+      return rawPorts.map((port) => port.toString()).toList(growable: false);
+    }
+    if (rawPorts is String && rawPorts.trim().isNotEmpty) {
+      return <String>[rawPorts.trim()];
+    }
+    return const <String>[];
   }
 
   Future<void> _readOnce() async {
@@ -158,7 +214,7 @@ class _ScaleTesterScreenState extends State<ScaleTesterScreen> {
         actions: [
           IconButton(
             tooltip: 'Obnovit COM porty',
-            onPressed: _refreshPorts,
+            onPressed: () => unawaited(_refreshPorts()),
             icon: const Icon(Icons.refresh),
           ),
         ],
@@ -202,9 +258,9 @@ class _ScaleTesterScreenState extends State<ScaleTesterScreen> {
                       onChanged: _busy || _continuous
                           ? null
                           : (value) => setState(
-                              () => _protocol =
-                                  value ?? ScaleService.casErEcr10Protocol,
-                            ),
+                                () => _protocol =
+                                    value ?? ScaleService.casErEcr10Protocol,
+                              ),
                     ),
                     const SizedBox(height: 12),
                     Row(
