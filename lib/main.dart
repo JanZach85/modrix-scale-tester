@@ -217,6 +217,11 @@ try {
             onPressed: () => unawaited(_refreshPorts()),
             icon: const Icon(Icons.refresh),
           ),
+          IconButton(
+            tooltip: 'Zavřít',
+            onPressed: () => exit(0),
+            icon: const Icon(Icons.close),
+          ),
         ],
       ),
       body: SafeArea(

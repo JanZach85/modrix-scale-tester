@@ -156,27 +156,7 @@ bool Win32Window::Show() {
     return false;
   }
 
-  const char* kiosk_mode_env = std::getenv("MODRIX_POS_KIOSK_MODE");
-  std::string kiosk_mode = kiosk_mode_env == nullptr ? "auto" : kiosk_mode_env;
-  if (kiosk_mode == "maximized") {
-    return ShowWindow(window_handle_, SW_MAXIMIZE);
-  }
-
-  HMONITOR monitor =
-      MonitorFromWindow(window_handle_, MONITOR_DEFAULTTONEAREST);
-  MONITORINFO monitor_info{};
-  monitor_info.cbSize = sizeof(monitor_info);
-  if (GetMonitorInfo(monitor, &monitor_info)) {
-    SetWindowLongPtr(window_handle_, GWL_STYLE, WS_POPUP | WS_VISIBLE);
-    SetWindowPos(window_handle_, HWND_TOP, monitor_info.rcMonitor.left,
-                 monitor_info.rcMonitor.top,
-                 monitor_info.rcMonitor.right - monitor_info.rcMonitor.left,
-                 monitor_info.rcMonitor.bottom - monitor_info.rcMonitor.top,
-                 SWP_FRAMECHANGED | SWP_SHOWWINDOW);
-    return true;
-  }
-
-  return ShowWindow(window_handle_, SW_MAXIMIZE);
+  return ShowWindow(window_handle_, SW_SHOWNORMAL);
 }
 
 // static

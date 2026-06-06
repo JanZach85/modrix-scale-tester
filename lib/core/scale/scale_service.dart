@@ -6,10 +6,15 @@ import 'package:flutter/foundation.dart';
 import 'package:libserialport/libserialport.dart';
 
 class ScaleProtocolException implements Exception {
-  ScaleProtocolException(this.message, {this.rawBytes = const <int>[]});
+  ScaleProtocolException(
+    this.message, {
+    this.rawBytes = const <int>[],
+    this.code,
+  });
 
   final String message;
   final List<int> rawBytes;
+  final String? code;
 
   @override
   String toString() => message;
@@ -109,6 +114,237 @@ class _WindowsScaleHelperResult {
   final String stderr;
 }
 
+class _WindowsScaleHelperPayload {
+  const _WindowsScaleHelperPayload({
+    required this.payload,
+    required this.totalMs,
+    required this.requestId,
+    required this.restartCount,
+    required this.mode,
+  });
+
+  final Map<String, dynamic> payload;
+  final int totalMs;
+  final int requestId;
+  final int restartCount;
+  final String mode;
+}
+
+class _WindowsScaleHelperTransportException implements Exception {
+  const _WindowsScaleHelperTransportException(this.message);
+
+  final String message;
+
+  @override
+  String toString() => message;
+}
+
+class _WindowsScaleHelperClient {
+  Process? _process;
+  Directory? _helperDir;
+  StreamSubscription<String>? _stdoutSubscription;
+  StreamSubscription<String>? _stderrSubscription;
+  final Map<int, Completer<Map<String, dynamic>>> _pending =
+      <int, Completer<Map<String, dynamic>>>{};
+  final StringBuffer _stderrBuffer = StringBuffer();
+  Future<void>? _startFuture;
+  int _requestSeq = 0;
+  int _restartCount = 0;
+
+  int get restartCount => _restartCount;
+
+  Future<_WindowsScaleHelperPayload> read({
+    required String portName,
+    required ScaleProtocolDefinition definition,
+    required Duration timeout,
+    required int baudRate,
+    required int dataBits,
+    required String parity,
+    required int stopBits,
+  }) async {
+    await _ensureStarted();
+    final process = _process;
+    if (process == null) {
+      throw const _WindowsScaleHelperTransportException(
+        'Windows scale helper is not running',
+      );
+    }
+
+    final requestId = ++_requestSeq;
+    final completer = Completer<Map<String, dynamic>>();
+    _pending[requestId] = completer;
+    final request = <String, dynamic>{
+      'request_id': requestId,
+      'port_name': portName,
+      'baud_rate': baudRate,
+      'data_bits': dataBits,
+      'parity': ScaleService._windowsParity(parity),
+      'stop_bits': ScaleService._windowsStopBits(stopBits),
+      'protocol': definition.protocol,
+      'timeout_ms': timeout.inMilliseconds,
+    };
+
+    final totalWatch = Stopwatch()..start();
+    try {
+      process.stdin.writeln(jsonEncode(request));
+      await process.stdin.flush();
+    } catch (e) {
+      _pending.remove(requestId);
+      await _restart();
+      throw _WindowsScaleHelperTransportException(
+        'Windows scale helper write failed: $e',
+      );
+    }
+
+    final deadline = timeout + const Duration(seconds: 2);
+    Map<String, dynamic> payload;
+    try {
+      payload = await completer.future.timeout(deadline);
+    } on TimeoutException {
+      _pending.remove(requestId);
+      await _restart();
+      throw _WindowsScaleHelperTransportException(
+        'Timed out waiting for persistent Windows scale helper after '
+        '${deadline.inMilliseconds} ms',
+      );
+    }
+    totalWatch.stop();
+
+    return _WindowsScaleHelperPayload(
+      payload: payload,
+      totalMs: totalWatch.elapsedMilliseconds,
+      requestId: requestId,
+      restartCount: _restartCount,
+      mode: 'persistent',
+    );
+  }
+
+  Future<void> dispose() async {
+    try {
+      _process?.stdin.writeln(jsonEncode({'command': 'shutdown'}));
+      await _process?.stdin.flush();
+    } catch (_) {}
+    _process?.kill();
+    _process = null;
+    await _stdoutSubscription?.cancel();
+    await _stderrSubscription?.cancel();
+    _stdoutSubscription = null;
+    _stderrSubscription = null;
+    _completePendingWithError(
+      const _WindowsScaleHelperTransportException(
+        'Windows scale helper stopped',
+      ),
+    );
+    try {
+      await _helperDir?.delete(recursive: true);
+    } catch (_) {}
+    _helperDir = null;
+  }
+
+  Future<void> _ensureStarted() {
+    final running = _process;
+    if (running != null) return Future<void>.value();
+    return _startFuture ??= _start();
+  }
+
+  Future<void> _start() async {
+    try {
+      _helperDir ??=
+          await Directory.systemTemp.createTemp('modrix_scale_helper_live_');
+      final helperFile = File(
+        '${_helperDir!.path}${Platform.pathSeparator}scale_helper_server.ps1',
+      );
+      await helperFile.writeAsString(
+        ScaleService._windowsScaleHelperServerScript,
+        encoding: utf8,
+      );
+      final process = await Process.start(
+        'powershell.exe',
+        <String>[
+          '-NoProfile',
+          '-NonInteractive',
+          '-ExecutionPolicy',
+          'Bypass',
+          '-File',
+          helperFile.path,
+        ],
+        runInShell: false,
+      );
+      _process = process;
+      _stderrBuffer.clear();
+      _stdoutSubscription = process.stdout
+          .transform(utf8.decoder)
+          .transform(const LineSplitter())
+          .listen(_handleLine, onError: _handleStreamError);
+      _stderrSubscription = process.stderr
+          .transform(utf8.decoder)
+          .listen((chunk) => _stderrBuffer.write(chunk));
+      unawaited(process.exitCode.then((exitCode) {
+        if (identical(_process, process)) {
+          _process = null;
+          _completePendingWithError(
+            _WindowsScaleHelperTransportException(
+              'Windows scale helper exited with code $exitCode: '
+              '${_stderrBuffer.toString().trim()}',
+            ),
+          );
+        }
+      }));
+    } on ProcessException catch (e) {
+      throw _WindowsScaleHelperTransportException(
+        'Windows scale helper could not start powershell.exe: ${e.message}',
+      );
+    } finally {
+      _startFuture = null;
+    }
+  }
+
+  void _handleLine(String line) {
+    final trimmed = line.trim();
+    if (trimmed.isEmpty) return;
+    Map<String, dynamic> payload;
+    try {
+      payload = Map<String, dynamic>.from(jsonDecode(trimmed) as Map);
+    } catch (_) {
+      _completePendingWithError(
+        _WindowsScaleHelperTransportException(
+          'Windows scale helper returned invalid data: $trimmed',
+        ),
+      );
+      return;
+    }
+    final requestId = payload['request_id'];
+    if (requestId is! num) return;
+    final completer = _pending.remove(requestId.toInt());
+    if (completer != null && !completer.isCompleted) {
+      completer.complete(payload);
+    }
+  }
+
+  void _handleStreamError(Object error) {
+    _completePendingWithError(
+      _WindowsScaleHelperTransportException(
+        'Windows scale helper stream failed: $error',
+      ),
+    );
+  }
+
+  Future<void> _restart() async {
+    _restartCount += 1;
+    await dispose();
+  }
+
+  void _completePendingWithError(Object error) {
+    final pending = List<Completer<Map<String, dynamic>>>.from(
+      _pending.values,
+    );
+    _pending.clear();
+    for (final completer in pending) {
+      if (!completer.isCompleted) completer.completeError(error);
+    }
+  }
+}
+
 class ScaleService {
   static const String casErEcr1Protocol = 'cas_er_ecr1';
   static const String casErEcr2Protocol = 'cas_er_ecr2';
@@ -135,6 +371,11 @@ class ScaleService {
   static const int _rs = 0x1E;
   static const int _requestWeight = 0x57; // 'W'
   static const Duration _windowsHelperStartupBudget = Duration(seconds: 10);
+  static const Duration _unstableRetryDelay = Duration(milliseconds: 150);
+  static const int _readMaxAttempts = 5;
+  static const int _healthMaxAttempts = 2;
+  static final _WindowsScaleHelperClient _windowsHelperClient =
+      _WindowsScaleHelperClient();
 
   static const List<ScaleProtocolDefinition> supportedProtocols = [
     ScaleProtocolDefinition(
@@ -241,9 +482,12 @@ class ScaleService {
   @visibleForTesting
   static String get windowsScaleReadScriptForTesting => _windowsScaleReadScript;
 
-  static ScaleProtocolDefinition defaultProtocolDefinition = protocolDefinition(
-    casErEcr10Protocol,
-  );
+  @visibleForTesting
+  static String get windowsScaleHelperServerScriptForTesting =>
+      _windowsScaleHelperServerScript;
+
+  static ScaleProtocolDefinition defaultProtocolDefinition =
+      protocolDefinition(casErEcr10Protocol);
 
   static ScaleProtocolDefinition protocolDefinition(String? rawProtocol) {
     final protocol = normalizeProtocol(rawProtocol);
@@ -302,13 +546,45 @@ class ScaleService {
     Map<String, dynamic> config, {
     Duration timeout = const Duration(milliseconds: 1500),
   }) {
+    return _readFromConfigWithRetries(
+      config,
+      timeout: timeout,
+      maxAttempts: _readMaxAttempts,
+    );
+  }
+
+  Future<ScaleReading> healthCheckFromConfig(
+    Map<String, dynamic> config, {
+    Duration timeout = const Duration(milliseconds: 800),
+  }) {
+    return _readFromConfigWithRetries(
+      config,
+      timeout: timeout,
+      maxAttempts: _healthMaxAttempts,
+    );
+  }
+
+  Future<void> dispose() async {
+    if (Platform.isWindows) {
+      await _windowsHelperClient.dispose();
+    }
+  }
+
+  Future<ScaleReading> _readFromConfigWithRetries(
+    Map<String, dynamic> config, {
+    required Duration timeout,
+    required int maxAttempts,
+  }) async {
     final definition = protocolDefinition(config['protocol']?.toString());
     final address = _normalizePortName(config['address']);
     if (address == null) {
-      throw ScaleProtocolException('Scale serial address is not configured');
+      throw ScaleProtocolException(
+        'Scale serial address is not configured',
+        code: 'not_configured',
+      );
     }
 
-    return readProtocol(
+    return _readProtocolWithRetries(
       portName: address,
       definition: definition,
       timeout: timeout,
@@ -316,6 +592,7 @@ class ScaleService {
       dataBits: _intConfig(config['data_bits']) ?? definition.dataBits,
       parity: config['parity']?.toString() ?? definition.parity,
       stopBits: _intConfig(config['stop_bits']) ?? definition.stopBits,
+      maxAttempts: maxAttempts,
     );
   }
 
@@ -332,6 +609,61 @@ class ScaleService {
       dataBits: 8,
       parity: 'none',
       stopBits: 1,
+    );
+  }
+
+  Future<ScaleReading> _readProtocolWithRetries({
+    required String portName,
+    required ScaleProtocolDefinition definition,
+    required Duration timeout,
+    required int baudRate,
+    required int dataBits,
+    required String parity,
+    required int stopBits,
+    required int maxAttempts,
+  }) async {
+    final attempts = maxAttempts.clamp(1, 20);
+    var unstableAttempts = 0;
+    ScaleProtocolException? lastUnstable;
+    for (var attempt = 1; attempt <= attempts; attempt++) {
+      try {
+        final reading = await readProtocol(
+          portName: portName,
+          definition: definition,
+          timeout: timeout,
+          baudRate: baudRate,
+          dataBits: dataBits,
+          parity: parity,
+          stopBits: stopBits,
+        );
+        if (reading.stable) {
+          return reading.copyWith(
+            diagnostics: {
+              ...?reading.diagnostics,
+              'attempts': attempt,
+              'unstable_attempts': unstableAttempts,
+            },
+          );
+        }
+        unstableAttempts += 1;
+        lastUnstable = ScaleProtocolException(
+          'Scale is not stable',
+          rawBytes: reading.rawBytes,
+          code: 'unstable',
+        );
+      } on ScaleProtocolException catch (e) {
+        if (!_isUnstableScaleError(e)) rethrow;
+        unstableAttempts += 1;
+        lastUnstable = e;
+      }
+      if (attempt < attempts) {
+        await Future<void>.delayed(_unstableRetryDelay);
+      }
+    }
+    throw ScaleProtocolException(
+      lastUnstable?.message ?? 'Scale is not stable',
+      rawBytes: lastUnstable?.rawBytes ?? const <int>[],
+      code: 'unstable',
     );
   }
 
@@ -437,6 +769,39 @@ class ScaleService {
     required String parity,
     required int stopBits,
   }) async {
+    try {
+      final result = await _windowsHelperClient.read(
+        portName: portName,
+        definition: definition,
+        timeout: timeout,
+        baudRate: baudRate,
+        dataBits: dataBits,
+        parity: parity,
+        stopBits: stopBits,
+      );
+      return _scaleReadingFromWindowsPayload(definition, result);
+    } on _WindowsScaleHelperTransportException {
+      return _readProtocolViaWindowsOneShotProcess(
+        portName: portName,
+        definition: definition,
+        timeout: timeout,
+        baudRate: baudRate,
+        dataBits: dataBits,
+        parity: parity,
+        stopBits: stopBits,
+      );
+    }
+  }
+
+  Future<ScaleReading> _readProtocolViaWindowsOneShotProcess({
+    required String portName,
+    required ScaleProtocolDefinition definition,
+    required Duration timeout,
+    required int baudRate,
+    required int dataBits,
+    required String parity,
+    required int stopBits,
+  }) async {
     final totalWatch = Stopwatch()..start();
     Directory? helperDir;
     _WindowsScaleHelperResult result;
@@ -446,21 +811,24 @@ class ScaleService {
         '${helperDir.path}${Platform.pathSeparator}read_scale.ps1',
       );
       await helperFile.writeAsString(_windowsScaleReadScript, encoding: utf8);
-      result = await _runWindowsScaleHelper(<String>[
-        '-NoProfile',
-        '-NonInteractive',
-        '-ExecutionPolicy',
-        'Bypass',
-        '-File',
-        helperFile.path,
-        portName,
-        baudRate.toString(),
-        dataBits.toString(),
-        _windowsParity(parity),
-        _windowsStopBits(stopBits),
-        definition.protocol,
-        timeout.inMilliseconds.toString(),
-      ], timeout + _windowsHelperStartupBudget);
+      result = await _runWindowsScaleHelper(
+        <String>[
+          '-NoProfile',
+          '-NonInteractive',
+          '-ExecutionPolicy',
+          'Bypass',
+          '-File',
+          helperFile.path,
+          portName,
+          baudRate.toString(),
+          dataBits.toString(),
+          _windowsParity(parity),
+          _windowsStopBits(stopBits),
+          definition.protocol,
+          timeout.inMilliseconds.toString(),
+        ],
+        timeout + _windowsHelperStartupBudget,
+      );
     } finally {
       try {
         await helperDir?.delete(recursive: true);
@@ -496,6 +864,7 @@ class ScaleService {
     final rawBytes = _bytesFromHex(payload['raw_hex']?.toString() ?? '');
     final diagnostics = <String, dynamic>{
       'driver': 'windows_powershell_serialport',
+      'helper_mode': 'oneshot',
       'total_ms': totalWatch.elapsedMilliseconds,
       if (payload['helper_ms'] is num)
         'helper_ms': (payload['helper_ms'] as num).toInt(),
@@ -508,6 +877,39 @@ class ScaleService {
     };
     return _parseProtocolFrame(definition.protocol, rawBytes).copyWith(
       responseTimeMs: totalWatch.elapsedMilliseconds,
+      diagnostics: diagnostics,
+    );
+  }
+
+  ScaleReading _scaleReadingFromWindowsPayload(
+    ScaleProtocolDefinition definition,
+    _WindowsScaleHelperPayload result,
+  ) {
+    final payload = result.payload;
+    if (payload['ok'] != true) {
+      throw ScaleProtocolException(
+        payload['error']?.toString() ?? 'Windows scale helper failed',
+      );
+    }
+
+    final rawBytes = _bytesFromHex(payload['raw_hex']?.toString() ?? '');
+    final diagnostics = <String, dynamic>{
+      'driver': 'windows_powershell_serialport',
+      'helper_mode': result.mode,
+      'total_ms': result.totalMs,
+      'request_id': result.requestId,
+      'helper_restart_count': result.restartCount,
+      if (payload['helper_ms'] is num)
+        'helper_ms': (payload['helper_ms'] as num).toInt(),
+      if (payload['port_open_ms'] is num)
+        'port_open_ms': (payload['port_open_ms'] as num).toInt(),
+      if (payload['read_ms'] is num)
+        'read_ms': (payload['read_ms'] as num).toInt(),
+      if (payload['raw_length'] is num)
+        'raw_length': (payload['raw_length'] as num).toInt(),
+    };
+    return _parseProtocolFrame(definition.protocol, rawBytes).copyWith(
+      responseTimeMs: result.totalMs,
       diagnostics: diagnostics,
     );
   }
@@ -572,7 +974,11 @@ class ScaleService {
   }
 
   static ScaleReading _readEcr3(SerialPort port, Duration timeout) {
-    final passive = _tryReadUntil(port, _cr, const Duration(milliseconds: 450));
+    final passive = _tryReadUntil(
+      port,
+      _cr,
+      const Duration(milliseconds: 450),
+    );
     if (passive != null) return parseCasErEcr3Frame(passive);
     _write(port, const <int>[_requestWeight]);
     return parseCasErEcr3Frame(_readUntil(port, _cr, timeout));
@@ -630,10 +1036,8 @@ class ScaleService {
       );
     }
     if (frame[7] != _xor(frame.sublist(1, 7))) {
-      throw ScaleProtocolException(
-        'CAS ER+ ECr1 BCC mismatch',
-        rawBytes: frame,
-      );
+      throw ScaleProtocolException('CAS ER+ ECr1 BCC mismatch',
+          rawBytes: frame);
     }
     final payload = String.fromCharCodes(frame.sublist(1, 7));
     return _reading(
@@ -1077,11 +1481,268 @@ class ScaleService {
     return states.isEmpty ? payload : states.join(', ');
   }
 
+  static bool _isUnstableScaleError(ScaleProtocolException error) {
+    if (error.code == 'unstable') return true;
+    final message = error.message.toLowerCase();
+    return message.contains('not stable') ||
+        message.contains('motion') ||
+        message.contains('unstable');
+  }
+
   static int? _intConfig(Object? value) {
     if (value is int) return value;
     if (value is num) return value.toInt();
     return int.tryParse(value?.toString() ?? '');
   }
+
+  static const String _windowsScaleHelperServerScript = r'''
+$ErrorActionPreference = "Stop"
+$OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+
+try {
+    $serialPortType = [System.IO.Ports.SerialPort]
+    $parityType = [System.IO.Ports.Parity]
+    $stopBitsType = [System.IO.Ports.StopBits]
+} catch {
+    $serialPortType = $null
+    $parityType = $null
+    $stopBitsType = $null
+}
+
+function Write-JsonLine($payload) {
+    [Console]::Out.WriteLine(($payload | ConvertTo-Json -Compress -Depth 8))
+    [Console]::Out.Flush()
+}
+
+function Resolve-Parity($value) {
+    $normalized = if ($null -eq $value) { "" } else { $value.ToString().Trim().ToLowerInvariant() }
+    switch ($normalized) {
+        "" { return [System.Enum]::Parse($parityType, "None") }
+        "none" { return [System.Enum]::Parse($parityType, "None") }
+        "n" { return [System.Enum]::Parse($parityType, "None") }
+        "0" { return [System.Enum]::Parse($parityType, "None") }
+        "even" { return [System.Enum]::Parse($parityType, "Even") }
+        "e" { return [System.Enum]::Parse($parityType, "Even") }
+        "2" { return [System.Enum]::Parse($parityType, "Even") }
+        "odd" { return [System.Enum]::Parse($parityType, "Odd") }
+        "o" { return [System.Enum]::Parse($parityType, "Odd") }
+        "1" { return [System.Enum]::Parse($parityType, "Odd") }
+        default { throw "Unsupported scale serial parity: '$value'" }
+    }
+}
+
+function Resolve-StopBits($value) {
+    $normalized = if ($null -eq $value) { "" } else { $value.ToString().Trim().ToLowerInvariant() }
+    switch ($normalized) {
+        "" { return [System.Enum]::Parse($stopBitsType, "One") }
+        "1" { return [System.Enum]::Parse($stopBitsType, "One") }
+        "one" { return [System.Enum]::Parse($stopBitsType, "One") }
+        "2" { return [System.Enum]::Parse($stopBitsType, "Two") }
+        "two" { return [System.Enum]::Parse($stopBitsType, "Two") }
+        default { throw "Unsupported scale serial stop bits: '$value'" }
+    }
+}
+
+function Convert-ToHex([byte[]]$bytes) {
+    if ($null -eq $bytes -or $bytes.Length -eq 0) { return "" }
+    return (($bytes | ForEach-Object { $_.ToString("X2") }) -join " ")
+}
+
+function Write-Bytes($port, [int[]]$values) {
+    [byte[]]$bytes = $values
+    $port.Write($bytes, 0, $bytes.Length)
+}
+
+function Read-Until($port, [int]$delimiter, [int]$timeout) {
+    $deadline = [DateTime]::UtcNow.AddMilliseconds($timeout)
+    $buffer = [System.Collections.Generic.List[byte]]::new()
+    while ([DateTime]::UtcNow -lt $deadline) {
+        try {
+            $value = $port.ReadByte()
+            if ($value -ge 0) {
+                $buffer.Add([byte]$value)
+                if ($value -eq 0x15) {
+                    throw "Scale returned NAK"
+                }
+                if ($value -eq $delimiter) {
+                    return $buffer.ToArray()
+                }
+            }
+        } catch [System.TimeoutException] {
+        }
+    }
+    return $buffer.ToArray()
+}
+
+function Invoke-ScaleRead($request) {
+    $helperWatch = [System.Diagnostics.Stopwatch]::StartNew()
+    $portOpenMs = $null
+    $readMs = $null
+    $requestId = $request.request_id
+
+    if ($null -eq $serialPortType) {
+        $helperWatch.Stop()
+        return @{
+            ok = $false
+            request_id = $requestId
+            error = "Windows serial port runtime is not available. Install or repair Windows PowerShell/.NET Framework with System.IO.Ports support."
+            helper_ms = $helperWatch.ElapsedMilliseconds
+            port_open_ms = $portOpenMs
+            read_ms = $readMs
+        }
+    }
+
+    $portName = if ($null -eq $request.port_name) { "" } else { $request.port_name.ToString().Trim().Trim('"').Trim("'").Trim() }
+    if ([string]::IsNullOrWhiteSpace($portName) -or $portName.ToLowerInvariant() -eq "null" -or $portName -eq "-") {
+        $helperWatch.Stop()
+        return @{
+            ok = $false
+            request_id = $requestId
+            error = "Scale serial address is not configured"
+            helper_ms = $helperWatch.ElapsedMilliseconds
+            port_open_ms = $portOpenMs
+            read_ms = $readMs
+        }
+    }
+
+    $port = $null
+    try {
+        $baudRate = [int]$request.baud_rate
+        $dataBits = [int]$request.data_bits
+        $parity = Resolve-Parity $request.parity
+        $stopBits = Resolve-StopBits $request.stop_bits
+        $protocol = if ($null -eq $request.protocol) { "" } else { $request.protocol.ToString().Trim().ToLowerInvariant() }
+        $timeoutMs = [int]$request.timeout_ms
+        if ($timeoutMs -le 0) { $timeoutMs = 1500 }
+
+        $port = [Activator]::CreateInstance($serialPortType)
+        $port.PortName = $portName
+        $port.BaudRate = $baudRate
+        $port.Parity = $parity
+        $port.DataBits = $dataBits
+        $port.StopBits = $stopBits
+        $port.ReadTimeout = 80
+        $port.WriteTimeout = 500
+        $port.RtsEnable = $true
+        $port.DtrEnable = $true
+        $openWatch = [System.Diagnostics.Stopwatch]::StartNew()
+        $port.Open()
+        $port.DiscardInBuffer()
+        $port.DiscardOutBuffer()
+        $openWatch.Stop()
+        $portOpenMs = $openWatch.ElapsedMilliseconds
+
+        [byte[]]$raw = @()
+        $readWatch = [System.Diagnostics.Stopwatch]::StartNew()
+        switch ($protocol) {
+            "cas_er_ecr1" {
+                Write-Bytes $port @(0x05)
+                $ack = Read-Until $port 0x06 $timeoutMs
+                if ($ack.Length -ne 1 -or $ack[0] -ne 0x06) {
+                    throw "CAS ER+ ECr1 did not acknowledge ENQ: $(Convert-ToHex $ack)"
+                }
+                Write-Bytes $port @(0x12)
+                $raw = Read-Until $port 0x03 $timeoutMs
+            }
+            "cas_er_ecr2" {
+                Write-Bytes $port @(0x57)
+                $raw = Read-Until $port 0x0D $timeoutMs
+            }
+            "cas_er_ecr3" {
+                $raw = Read-Until $port 0x0D 450
+                if ($raw.Length -eq 0) {
+                    Write-Bytes $port @(0x57)
+                    $raw = Read-Until $port 0x0D $timeoutMs
+                }
+            }
+            "cas_er_ecr4" {
+                Write-Bytes $port @(0x57, 0x0D)
+                $raw = Read-Until $port 0x03 $timeoutMs
+            }
+            "cas_er_ecr5" {
+                Write-Bytes $port @(0x57, 0x0D)
+                $raw = Read-Until $port 0x03 $timeoutMs
+            }
+            "cas_er_ecr6" {
+                Write-Bytes $port @(0x05)
+                $ack = Read-Until $port 0x06 $timeoutMs
+                if ($ack.Length -ne 1 -or $ack[0] -ne 0x06) {
+                    throw "CAS ER+ ECr6 did not acknowledge ENQ: $(Convert-ToHex $ack)"
+                }
+                Write-Bytes $port @(0x11)
+                $raw = Read-Until $port 0x0A $timeoutMs
+            }
+            "cas_er_ecr8" {
+                Write-Bytes $port @(0x57, 0x0D)
+                $raw = Read-Until $port 0x03 $timeoutMs
+            }
+            "cas_er_ecr10" {
+                Write-Bytes $port @(0x57)
+                $raw = Read-Until $port 0x0D $timeoutMs
+            }
+            "cas_er_ecr13" {
+                Write-Bytes $port @(0x05)
+                $raw = Read-Until $port 0x1E $timeoutMs
+            }
+            "cas_er_ecr14" {
+                $raw = Read-Until $port 0x1E $timeoutMs
+            }
+            "cas_er_ecr15" {
+                $raw = Read-Until $port 0x1E $timeoutMs
+            }
+            default {
+                throw "Unsupported scale protocol: $protocol"
+            }
+        }
+        $readWatch.Stop()
+        $readMs = $readWatch.ElapsedMilliseconds
+        $helperWatch.Stop()
+
+        return @{
+            ok = $true
+            request_id = $requestId
+            raw_hex = Convert-ToHex $raw
+            raw_length = $raw.Length
+            helper_ms = $helperWatch.ElapsedMilliseconds
+            port_open_ms = $portOpenMs
+            read_ms = $readMs
+        }
+    } catch {
+        $helperWatch.Stop()
+        return @{
+            ok = $false
+            request_id = $requestId
+            error = $_.Exception.Message
+            helper_ms = $helperWatch.ElapsedMilliseconds
+            port_open_ms = $portOpenMs
+            read_ms = $readMs
+        }
+    } finally {
+        if ($null -ne $port) {
+            if ($port.IsOpen) { $port.Close() }
+            $port.Dispose()
+        }
+    }
+}
+
+while ($true) {
+    $line = [Console]::In.ReadLine()
+    if ($null -eq $line) { break }
+    if ([string]::IsNullOrWhiteSpace($line)) { continue }
+    try {
+        $request = $line | ConvertFrom-Json
+        if ($request.command -eq "shutdown") { break }
+        Write-JsonLine (Invoke-ScaleRead $request)
+    } catch {
+        Write-JsonLine @{
+            ok = $false
+            request_id = $null
+            error = $_.Exception.Message
+        }
+    }
+}
+''';
 
   static const String _windowsScaleReadScript = r'''
 param(
