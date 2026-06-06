@@ -7,6 +7,8 @@ import 'package:flutter/material.dart';
 import 'core/scale/scale_service.dart';
 import 'core/widgets/modrix_brand_mark.dart';
 
+const appVersion = '1.0.0';
+
 void main() {
   runApp(const ScaleTesterApp());
 }
@@ -239,6 +241,12 @@ try {
                     Text(
                       'Samostatný test sériové váhy',
                       style: Theme.of(context).textTheme.headlineSmall,
+                      textAlign: TextAlign.center,
+                    ),
+                    const SizedBox(height: 6),
+                    Text(
+                      'Verze $appVersion',
+                      style: Theme.of(context).textTheme.bodySmall,
                       textAlign: TextAlign.center,
                     ),
                     const SizedBox(height: 24),
