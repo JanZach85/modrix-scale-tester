@@ -7,7 +7,7 @@ import 'package:flutter/material.dart';
 import 'core/scale/scale_service.dart';
 import 'core/widgets/modrix_brand_mark.dart';
 
-const appVersion = '1.0.0';
+const appVersion = '1.0.1';
 
 void main() {
   runApp(const ScaleTesterApp());
