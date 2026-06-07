@@ -5,9 +5,10 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 
 import 'core/scale/scale_service.dart';
+import 'core/update/github_update_service.dart';
 import 'core/widgets/modrix_brand_mark.dart';
 
-const appVersion = '1.0.1';
+const appVersion = '1.0.2';
 
 void main() {
   runApp(const ScaleTesterApp());
@@ -39,6 +40,10 @@ class ScaleTesterScreen extends StatefulWidget {
 
 class _ScaleTesterScreenState extends State<ScaleTesterScreen> {
   final _scaleService = ScaleService();
+  final _updateService = const GitHubUpdateService(
+    owner: 'JanZach85',
+    repo: 'modrix-scale-tester',
+  );
   final _portController = TextEditingController();
   final _timeoutController = TextEditingController(text: '1500');
   final _intervalController = TextEditingController(text: '1000');
@@ -50,6 +55,7 @@ class _ScaleTesterScreenState extends State<ScaleTesterScreen> {
   String? _lastError;
   bool _busy = false;
   bool _continuous = false;
+  bool _checkingUpdate = false;
   Timer? _timer;
 
   @override
@@ -207,6 +213,70 @@ try {
     });
   }
 
+  Future<void> _checkForUpdate() async {
+    if (_checkingUpdate) return;
+    setState(() => _checkingUpdate = true);
+    try {
+      final info = await _updateService.check(appVersion);
+      _log(
+        'Aktualizace: aktuální ${info.currentVersion}, '
+        'poslední ${info.latestVersion}',
+      );
+      if (!mounted) return;
+      await _showUpdateDialog(info);
+    } catch (error) {
+      _log('CHYBA aktualizace: $error');
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Kontrola aktualizace selhala: $error')),
+      );
+    } finally {
+      if (mounted) setState(() => _checkingUpdate = false);
+    }
+  }
+
+  Future<void> _showUpdateDialog(GitHubUpdateInfo info) async {
+    final title = info.updateAvailable
+        ? 'Je dostupná nová verze'
+        : 'Aplikace je aktuální';
+    final message = info.updateAvailable
+        ? 'Aktuální verze: ${info.currentVersion}\n'
+            'Dostupná verze: ${info.latestVersion}'
+        : 'Používáte verzi ${info.currentVersion}.';
+    return showDialog<void>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text(title),
+        content: Text(message),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(),
+            child: const Text('Zavřít'),
+          ),
+          if (info.updateAvailable)
+            FilledButton.icon(
+              onPressed: () async {
+                Navigator.of(context).pop();
+                final messenger = ScaffoldMessenger.of(this.context);
+                final opened = await _updateService.openUpdateUrl(info.url);
+                if (!opened) {
+                  messenger.showSnackBar(
+                    const SnackBar(
+                      content: Text(
+                        'Nepodařilo se otevřít stránku aktualizace',
+                      ),
+                    ),
+                  );
+                }
+              },
+              icon: const Icon(Icons.open_in_new),
+              label: const Text('Otevřít'),
+            ),
+        ],
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final definition = ScaleService.protocolDefinition(_protocol);
@@ -214,6 +284,18 @@ try {
       appBar: AppBar(
         title: const Text('MODRIX Test vahy'),
         actions: [
+          IconButton(
+            tooltip: 'Zkontrolovat aktualizace',
+            onPressed:
+                _checkingUpdate ? null : () => unawaited(_checkForUpdate()),
+            icon: _checkingUpdate
+                ? const SizedBox(
+                    width: 20,
+                    height: 20,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  )
+                : const Icon(Icons.system_update),
+          ),
           IconButton(
             tooltip: 'Obnovit COM porty',
             onPressed: () => unawaited(_refreshPorts()),
